@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
-import type { AcpState } from "../../lib/acpTypes";
+import type { AcpState, StartupCause } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
@@ -36,7 +36,7 @@ export function SessionBanners({
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
-  onRestartFailed?: (epoch: number, message: string) => void;
+  onRestartFailed?: (epoch: number, message: string, cause?: StartupCause) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
   trashedAt: string | null;
   archivedAt: string | null;
@@ -69,7 +69,7 @@ export function SessionBanners({
           restartFailed={state.restartFailedStart}
           restartEpoch={state.restartEpoch}
           onRetryStarted={(epoch, message) => onRestarted?.(epoch, message)}
-          onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message)}
+          onRetryFailed={onRestartFailed}
           cause={state.startupCause}
           onSwitchToTerminal={onSwitchToTerminal}
         />

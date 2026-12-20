@@ -31,6 +31,11 @@ pub(crate) struct FilePublication<'a> {
     pub(crate) validate: &'a dyn Fn() -> Result<()>,
 }
 
+/// The final rename failed after the source was read and validated.
+#[derive(Debug, thiserror::Error)]
+#[error("publishing anchored file")]
+pub(crate) struct FilePublishFailed;
+
 pub struct FileExchange<'a> {
     pub validate: &'a dyn Fn() -> Result<()>,
     pub version: &'a dyn Fn(&mut File) -> Result<Option<String>>,
@@ -1103,7 +1108,8 @@ impl AnchoredDir {
             nix::unistd::fsync(&stage.file)?;
         }
         if replace {
-            nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())?;
+            nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())
+                .context(FilePublishFailed)?;
         } else {
             match crate::process::rename_exclusive(
                 staging,
@@ -1115,7 +1121,7 @@ impl AnchoredDir {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Ok(false)
                 }
-                Err(error) => return Err(error).context("publishing anchored file seed"),
+                Err(error) => return Err(error).context(FilePublishFailed),
             }
         }
         if flush {

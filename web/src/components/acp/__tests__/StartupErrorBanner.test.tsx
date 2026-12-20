@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
+import { useReducer } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
+import { reducer } from "../../../hooks/acpSession/reducer";
 import type { AgentInstallInfo } from "../../../lib/api";
+import { reduceFrames } from "../../../lib/acpTypes";
 import type { AcpWorkerState } from "../../../lib/types";
+import { SessionBanners } from "../SessionBanners";
 import { StartupErrorBanner } from "../StartupErrorBanner";
 
 const writeClipboard = vi.fn();
@@ -26,6 +30,8 @@ const claude = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
   install_blocked: "setting_off",
   sandboxed: false,
   container_install_command: null,
+  managed_by: null,
+  doctor_command: null,
   ...over,
 });
 const opencode = claude({
@@ -103,6 +109,86 @@ afterEach(() => {
 });
 
 describe("StartupErrorBanner layout", () => {
+  it("keeps ownership guidance when replay reaches the respawn limit", async () => {
+    stubApi({ info: json(claude({ sandboxed: true, install_allowed: true })) });
+    const path = "/home/dev/.pi/sandbox-v2/s-1";
+    const cause = { kind: "sandbox_config_permission_denied", path } as const;
+    const parked = "Structured view worker failed to stay up after 5 restart attempts in 60s; auto-respawn paused.";
+    const frames = Array.from({ length: 6 }, (_, i) => ({
+      session_id: "s-1",
+      seq: i + 1,
+      event: { AgentStartupError: { message: i === 5 ? parked : "Permission denied", cause } },
+    }));
+    const { startupError, startupCause } = reduceFrames(frames);
+    const { container, findByText, getByRole } = render(
+      <StartupErrorBanner sessionId="s-1" message={startupError!} cause={startupCause} acpWorkerState="absent" />,
+    );
+    await findByText("Claude couldn't start in Structured view");
+    expect(getByRole("alert").textContent).toMatch(/automatic retries are paused/i);
+    expect(container.textContent).toContain(`sudo chown -R -h -- "$(id -u):$(id -g)" ${path}`);
+    expect(container.textContent).not.toMatch(/connector|npm install|acp doctor/i);
+    expect(buttons(container)).toEqual(["Retry"]);
+    const unrelated = { session_id: "s-1", seq: 7, event: { AgentStartupError: { message: SPAWN_MSG } } };
+    expect(reduceFrames([...frames, unrelated]).startupCause).toBeNull();
+  });
+
+  it.each([
+    ["absent", "spawn", true],
+    ["absent", "spawn", false],
+    ["running", "restart", true],
+    ["running", "restart", false],
+  ] as const)(
+    "keeps host ownership guidance after Retry (%s, %s, install allowed: %s)",
+    async (acpWorkerState, endpoint, install_allowed) => {
+      const path = "/home/dev's files/.claude/sandbox-v2/s-1";
+      const message = "sandbox container ensure failed: ensuring sandbox container: Permission denied";
+      const detail = `sandbox container ensure: ensuring sandbox container: accessing sandbox config ${path}: Permission denied`;
+      const cause = { kind: "sandbox_config_permission_denied", path } as const;
+      const spy = stubApi({
+        info: json(claude({ sandboxed: true, install_allowed })),
+        [endpoint]: json({ error: "sandbox_preparation_failed", message: detail, cause }, 500),
+      });
+      const initial = reduceFrames([{ session_id: "s-1", seq: 1, event: { AgentStartupError: { message, cause } } }]);
+      function Owner() {
+        const [state, send] = useReducer(reducer, initial);
+        return (
+          <SessionBanners
+            sessionId="s-1"
+            state={state}
+            acpWorkerState={acpWorkerState}
+            canRestart
+            startingAgent={null}
+            trashedAt={null}
+            archivedAt={null}
+            snoozedUntil={null}
+            dismissError={vi.fn()}
+            onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
+            onRestartFailed={(epoch, message, cause) => send({ kind: "restart_failed", epoch, message, cause })}
+          />
+        );
+      }
+      const { container, findByText, getByRole, getByText } = render(<Owner />);
+      const expectGuidance = async () => {
+        await findByText("Claude couldn't start in Structured view");
+        const alert = getByRole("alert").textContent;
+        expect(alert).toMatch(/permission/i);
+        expect(alert).toContain("host");
+        expect(alert).toContain(path);
+        expect(container.textContent).toContain('sudo chown -R -h -- "$(id -u):$(id -g)"');
+        expect(container.textContent).toContain("'/home/dev'\\''s files/.claude/sandbox-v2/s-1'");
+        expect(container.textContent).not.toMatch(/connector|inside the container|npm install|acp doctor/i);
+        expect(buttons(container)).toEqual(["Retry"]);
+        expect(getByRole("button", { name: "Retry" }).hasAttribute("disabled")).toBe(false);
+      };
+      await expectGuidance();
+      fireEvent.click(getByRole("button", { name: "Retry" }));
+      await expectGuidance();
+      expect(calls(spy, `/acp/${endpoint}`)).toBe(1);
+      fireEvent.click(getByRole("button", { name: "Details" }));
+      expect(getByText(detail)).toBeTruthy();
+    },
+  );
+
   it.each<{
     label: string;
     info: AgentInstallInfo | null;

@@ -9,6 +9,7 @@ use super::super::canonical_expected_path;
 use super::super::policy::Exception;
 use super::{Changed, DirectoryIdentity, NativeStateBoundary, ReadAccess, StateOrigin};
 use crate::session::anchored_fs::AnchoredDir;
+use crate::session::config::container_config::SandboxConfigPath;
 
 pub(super) struct Inventory<'a> {
     boundary: &'a NativeStateBoundary,
@@ -144,7 +145,8 @@ impl<'a> Inventory<'a> {
             }
         } else if mode == libc::S_IFDIR {
             // Decide before opening, so churn in a skipped tree cannot raise `Changed`.
-            if self.skip(&directory.path().join(leaf), origin) {
+            let path = directory.path().join(leaf);
+            if self.skip(&path, origin) {
                 return Ok(());
             }
             let child = directory.child(leaf).map_err(|error| {
@@ -154,6 +156,8 @@ impl<'a> Inventory<'a> {
                         lookup.display()
                     ))
                     .into()
+                } else if path.starts_with(&self.boundary.own_store) {
+                    error.context(SandboxConfigPath(self.boundary.own_store.clone()))
                 } else {
                     error
                 }

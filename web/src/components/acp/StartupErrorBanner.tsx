@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
+import { shellJoin } from "../../lib/toolPayload";
 import type { AcpWorkerState } from "../../lib/types";
 import type { AdapterUnavailableReason, StartupCause } from "../../lib/acpTypes";
 import { SandboxLoginDialog } from "../SandboxLoginDialog";
@@ -197,7 +198,7 @@ export function StartupErrorBanner({
   /** Hands the Retry to the startup line, which replaces this banner until the Agent starts or fails again. */
   onRetryStarted?: (epoch: number, message: string) => void;
   /** The Retry's request failed: its full detail, which becomes the next startup error. */
-  onRetryFailed?: (epoch: number, detail: string) => void;
+  onRetryFailed?: (epoch: number, detail: string, cause?: StartupCause) => void;
   /** Why the Daemon says the start failed. A login-required cause names the `command` and `profile` (a session outside the daemon's profile) the login runs for; the message already shows the whole recovery line. */
   cause?: StartupCause | null;
   /** Opens the switch-view confirmation; omitted where the Session can't switch. */
@@ -216,7 +217,7 @@ export function StartupErrorBanner({
   // A Worker still present would refuse a spawn, so Retry replaces it instead.
   const { state: retryState, respawn } = useRespawnSession(sessionId, null, {
     restart: acpWorkerState !== "absent",
-    onFailed: (_status, _error, detail) => onRetryFailed?.(restartEpoch, detail),
+    onFailed: (_status, _error, detail, cause) => onRetryFailed?.(restartEpoch, detail, cause),
   });
   // Install and retry also ends here, once its install succeeds.
   const respawnOrShow = async () => {
@@ -236,8 +237,8 @@ export function StartupErrorBanner({
   }, [sessionId, infoRequest]);
 
   const name = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1] ?? "The agent";
-  // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
-  const pinned =
+  const configPath = cause?.kind === "sandbox_config_permission_denied" ? cause.path : null;
+  const diagnosed =
     cause?.kind === "agent_cli_missing" ? (
       <>
         {cause.agent} isn't installed where the Daemon runs. Its connector drives the {cause.agent} CLI, so install it
@@ -250,10 +251,15 @@ export function StartupErrorBanner({
       </>
     ) : cause?.kind === "adapter_unavailable" ? (
       unavailableRemediation(cause.adapter, cause.reason)
+    ) : configPath ? (
+      <div className="wrap-anywhere">
+        The Daemon doesn't have permission to access the sandbox config at <Code>{configPath}</Code>. If root owns these
+        files, run the command below on the host as the user who runs the Daemon, then {RETRY}.
+      </div>
     ) : null;
   const specific = loginCase
     ? null
-    : (pinned ??
+    : (diagnosed ??
       specificRemediation(
         message,
         info?.agent ?? AGENT_IN_MESSAGE.exec(message)?.[1],
@@ -339,6 +345,7 @@ export function StartupErrorBanner({
           </div>
         )}
         <div className="mt-1 text-meta text-text-secondary">
+          {diagnosed && message.includes("auto-respawn paused.") && <div>Automatic retries are paused.</div>}
           {loginCase ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
@@ -362,6 +369,12 @@ export function StartupErrorBanner({
           )}
         </div>
       </div>
+      {configPath && (
+        <CommandBlock
+          command={`sudo chown -R -h -- "$(id -u):$(id -g)" ${shellJoin([configPath])}`}
+          testId="startup-error-banner-ownership"
+        />
+      )}
       {!loginCase && !specific && !canInstall && <InstallSteps info={info} notFound={notFound} />}
       <RecoveryActionRow
         primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}

@@ -14,7 +14,10 @@ use crate::session::anchored_fs::AnchoredDir;
 use crate::session::capture;
 use crate::session::config::SessionConfig;
 
-use super::{agent_config_mounts, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+use super::{
+    agent_config_mounts, AgentConfigMount, SandboxConfigPath, SANDBOX_PRIVATE_SUBDIR,
+    SANDBOX_SUBDIR,
+};
 
 mod guard;
 mod hermes;
@@ -516,7 +519,7 @@ fn publish_guarded_file(
     replace: bool,
 ) -> Result<bool> {
     let validate = || guard.validate();
-    destination.publish_file(
+    let result = destination.publish_file(
         leaf,
         file,
         permissions,
@@ -525,7 +528,13 @@ fn publish_guarded_file(
             staging: &guard.boundary.private_stage.anchor,
             validate: &validate,
         }),
-    )
+    );
+    match result {
+        Err(error) if error.is::<crate::session::anchored_fs::FilePublishFailed>() => {
+            Err(error).with_context(|| SandboxConfigPath(guard.boundary.own_store.clone()))
+        }
+        other => other,
+    }
 }
 
 pub(super) fn sync_agent_config(
@@ -541,21 +550,29 @@ pub(super) fn sync_agent_config(
     // must not reach the host. A host config directory is the user's own, where
     // following their links is what they asked for.
     let discovery_links = boundary.stopped_original.is_none();
-    let destination = AnchoredDir::open(sandbox_dir)?;
+    let store = || SandboxConfigPath(boundary.own_store.clone());
+    let destination = AnchoredDir::open(sandbox_dir).with_context(store)?;
+    let ensure_parent = |relative: &Path| {
+        destination
+            .create_child(relative.parent().unwrap_or(Path::new("")))
+            .with_context(store)
+    };
     for &(name, content) in seed_files {
         let relative = Path::new(name);
-        destination.create_child(relative.parent().unwrap_or(Path::new("")))?;
-        destination.publish_file(
-            relative,
-            &mut content.as_bytes(),
-            Permissions::from_mode(0o600),
-            false,
-            None,
-        )?;
+        ensure_parent(relative)?;
+        destination
+            .publish_file(
+                relative,
+                &mut content.as_bytes(),
+                Permissions::from_mode(0o600),
+                false,
+                None,
+            )
+            .with_context(store)?;
     }
     for &name in copy_files {
         let relative = Path::new(name);
-        let parent = destination.create_child(relative.parent().unwrap_or(Path::new("")))?;
+        let parent = ensure_parent(relative)?;
         let leaf = Path::new(
             relative
                 .file_name()
@@ -563,7 +580,8 @@ pub(super) fn sync_agent_config(
         );
         let preserve = preserve_files.contains(&name);
         let kind = parent
-            .entry_stat(leaf)?
+            .entry_stat(leaf)
+            .with_context(store)?
             .map(|stat| stat.st_mode & nix::libc::S_IFMT);
         // A directory cannot be renamed over; skip it rather than abort the sync.
         if preserve && matches!(kind, Some(nix::libc::S_IFREG | nix::libc::S_IFDIR)) {
@@ -580,7 +598,7 @@ pub(super) fn sync_agent_config(
     }
     for &name in copy_dirs {
         let relative = Path::new(name);
-        let parent = destination.create_child(relative.parent().unwrap_or(Path::new("")))?;
+        let parent = ensure_parent(relative)?;
         let leaf = Path::new(
             relative
                 .file_name()
@@ -1031,7 +1049,11 @@ fn seed_directory(
     discovery_links: bool,
     access: ReadAccess<'_>,
 ) -> Result<()> {
-    if destination.regular_lookup(leaf)?.is_some() {
+    if destination
+        .regular_lookup(leaf)
+        .with_context(|| SandboxConfigPath(boundary.own_store.clone()))?
+        .is_some()
+    {
         return Ok(());
     }
     let Some(canonical) = canonical_source(source, boundary, true, access)? else {
@@ -1080,7 +1102,9 @@ fn seed_directory(
             if private.anchor.child(&stage_name)?.identity()? != stage.identity()? {
                 anyhow::bail!("private resource stage changed before publication");
             }
-            destination.publish_directory(&private.anchor, &stage_name, leaf)
+            destination
+                .publish_directory(&private.anchor, &stage_name, leaf)
+                .with_context(|| SandboxConfigPath(boundary.own_store.clone()))
         });
     if !matches!(result, Ok(true)) {
         stage.remove_contents()?;
@@ -1420,17 +1444,13 @@ impl ConfigSnapshot<'_> {
             .directory
             .open_regular(Path::new("snapshot.db"), usize::MAX)?
             .context("SQLite did not produce a regular config snapshot")?;
-        let private = &self.guard.boundary.private_stage;
-        let validate = || self.guard.validate();
-        destination.publish_file(
-            leaf,
+        publish_guarded_file(
             &mut file,
+            &self.guard,
+            destination,
+            leaf,
             Permissions::from_mode(0o600),
             false,
-            Some(crate::session::anchored_fs::FilePublication {
-                staging: &private.anchor,
-                validate: &validate,
-            }),
         )
     }
 }
@@ -1531,7 +1551,10 @@ pub(super) fn seed_configured_resources(
     boundary: &NativeStateBoundary,
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
-    let destination = AnchoredDir::open(destination)?;
+    let store = || SandboxConfigPath(boundary.own_store.clone());
+    let destination = AnchoredDir::open(destination).with_context(store)?;
+    let read_store =
+        |name: &str, yaml| read_document(&destination, Path::new(name), yaml).with_context(store);
     let resources = ResourceSeed {
         mount,
         source,
@@ -1541,9 +1564,7 @@ pub(super) fn seed_configured_resources(
     };
     match mount.tool_name {
         "pi" => {
-            if let Some(settings) =
-                read_document(&destination, Path::new("agent/settings.json"), false)?
-            {
+            if let Some(settings) = read_store("agent/settings.json", false)? {
                 let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
                     for entry in settings
@@ -1593,10 +1614,9 @@ pub(super) fn seed_configured_resources(
         }
         "omp" => {
             let mut settings =
-                read_document(&destination, Path::new("agent/settings.json"), false)?
-                    .unwrap_or_else(|| serde_json::json!({}));
+                read_store("agent/settings.json", false)?.unwrap_or_else(|| serde_json::json!({}));
             for name in ["agent/config.yml", "agent/config.yaml"] {
-                if let Some(overrides) = read_document(&destination, Path::new(name), true)? {
+                if let Some(overrides) = read_store(name, true)? {
                     crate::session::config::settings_schema::merge_json(&mut settings, &overrides);
                     break;
                 }
@@ -1622,7 +1642,7 @@ pub(super) fn seed_configured_resources(
             // These are native instruction fields, not a walk over every
             // path-looking string in advisor configuration.
             for name in ["agent/WATCHDOG.yml", "agent/WATCHDOG.yaml"] {
-                if let Some(config) = read_document(&destination, Path::new(name), true)? {
+                if let Some(config) = read_store(name, true)? {
                     if let Some(instructions) = config
                         .get("instructions")
                         .and_then(serde_json::Value::as_str)
@@ -1663,8 +1683,7 @@ pub(super) fn seed_configured_resources(
             }
         }
         "gemini" | "qwen" => {
-            if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
-            {
+            if let Some(settings) = read_store("settings.json", false)? {
                 if let Some(names) = settings.pointer("/context/fileName") {
                     let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(

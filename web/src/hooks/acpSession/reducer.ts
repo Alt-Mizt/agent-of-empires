@@ -122,6 +122,7 @@ export type Action =
       kind: "restart_failed";
       epoch: number;
       message: string;
+      cause?: StartupCause;
     }
   | { kind: "dismiss_compaction_reminder" }
   | { kind: "dismiss_rejected_prompt"; id: string }
@@ -608,6 +609,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
           restartInFlight: false,
           restartEpoch: state.restartEpoch + 1,
           startupError: action.message,
+          startupCause: action.cause ?? null,
+          retriedError: action.cause ? null : state.retriedError,
         };
       return { ...state, restartFailure: action.message };
     case "dismiss_compaction_reminder":

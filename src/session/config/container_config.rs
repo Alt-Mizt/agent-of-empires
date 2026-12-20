@@ -1658,6 +1658,22 @@ fn seed_legacy_codex_auth(sandbox_dir: &Path, home: &Path) {
     }
 }
 
+/// Mark only access to the Session's store. Seeding also reads unrelated host files.
+#[derive(Debug, thiserror::Error)]
+#[error("accessing sandbox config {}", .0.display())]
+pub(crate) struct SandboxConfigPath(pub PathBuf);
+
+pub(crate) fn denied_sandbox_config(error: &anyhow::Error) -> Option<&Path> {
+    use std::io::{Error, ErrorKind};
+    let path = error.downcast_ref::<SandboxConfigPath>()?;
+    let kind = error.downcast_ref::<Error>().map(Error::kind).or_else(|| {
+        error
+            .downcast_ref::<nix::errno::Errno>()
+            .map(|e| Error::from(*e).kind())
+    })?;
+    (kind == ErrorKind::PermissionDenied).then_some(&path.0)
+}
+
 /// Sync a single agent's host config into its sandbox directory.
 /// Handles config file sync, keychain credential extraction, and home-level seed files.
 fn prepare_sandbox_dir(
@@ -1728,7 +1744,8 @@ fn seed_sandbox_dir_from(
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(&sandbox_dir)?;
+    std::fs::create_dir_all(&sandbox_dir)
+        .with_context(|| SandboxConfigPath(sandbox_dir.clone()))?;
 
     if host_dir.exists() {
         // Codex writes `trusted_hash` into `[hooks.state]` of the sandbox
@@ -1828,8 +1845,6 @@ fn seed_sandbox_dir_from(
                 );
             }
         }
-    } else {
-        std::fs::create_dir_all(&sandbox_dir)?;
     }
 
     for &name in mount.shared_credential_files {
@@ -1842,7 +1857,8 @@ fn seed_sandbox_dir_from(
     for &(filename, content) in &mount.home_seed_files {
         let path = sandbox_dir.join(filename);
         if !path.exists() {
-            std::fs::write(&path, content)?;
+            std::fs::write(&path, content)
+                .with_context(|| SandboxConfigPath(sandbox_dir.clone()))?;
         }
     }
 
@@ -2489,8 +2505,8 @@ pub fn refresh_agent_configs_for_instance<'a>(
                 }
             }
             Err(error) => tracing::warn!(target: "session.profile",
-                "Failed to refresh isolated {} config for {}: {}",
-                agent.name, instance_id, error
+                "Failed to refresh isolated {} config for {instance_id}: {}",
+                agent.name, crate::acp::state::StartupCause::format_sandbox_error(&error)
             ),
         }
     }
@@ -4340,6 +4356,19 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    #[test]
+    fn ownership_guidance_requires_permission_denied_on_the_sandbox_config() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("/home/dev/.claude/sandbox-v2/session");
+        let denied = anyhow::Error::new(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(denied_sandbox_config(&denied), None);
+        let config = denied.context(SandboxConfigPath(path.into()));
+        assert_eq!(denied_sandbox_config(&config), Some(path));
+        let missing = anyhow::Error::new(Error::from(ErrorKind::NotFound))
+            .context(SandboxConfigPath(path.into()));
+        assert_eq!(denied_sandbox_config(&missing), None);
+    }
+
     fn build_container_config(
         project_path_str: &str,
         sandbox_info: &SandboxInfo,
@@ -4861,6 +4890,74 @@ mod tests {
     }
 
     // --- sandbox config tests ---
+
+    fn prepare_pi_store(home: &Path) -> Result<PathBuf> {
+        let mount = agent_config_mounts()
+            .iter()
+            .find(|m| m.tool_name == "pi")
+            .unwrap();
+        prepare_owned_fixture(
+            mount,
+            home,
+            Some("pi-permissions"),
+            CredentialFold::Freshest,
+            &Default::default(),
+            home,
+        )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pi_reports_an_inaccessible_agent_directory_in_its_sandbox_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let home = home.path().canonicalize().unwrap();
+        let store = prepare_pi_store(&home).unwrap();
+        let agent = store.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        fs::write(home.join(".pi/agent/models.json"), "{}").unwrap();
+        for mode in [0o000, 0o555] {
+            fs::set_permissions(&agent, fs::Permissions::from_mode(mode)).unwrap();
+            let result = prepare_pi_store(&home);
+            fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                denied_sandbox_config(&error),
+                Some(store.as_path()),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pi_reports_an_unreadable_existing_settings_file_only_in_its_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let home = home.path().canonicalize().unwrap();
+        let host = home.join(".pi/agent/settings.json");
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, "{}").unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o000)).unwrap();
+        let store = prepare_pi_store(&home).unwrap();
+
+        fs::rename(host, store.join("agent/settings.json")).unwrap();
+        let error = prepare_pi_store(&home).unwrap_err();
+        assert_eq!(
+            denied_sandbox_config(&error),
+            Some(store.as_path()),
+            "{error:#}"
+        );
+    }
 
     fn sync_fixture(
         host: &Path,

@@ -1,16 +1,22 @@
 import { useState } from "react";
+import type { StartupCause } from "../lib/acpTypes";
 
 export type RespawnState = "idle" | "retrying" | "ok" | "failed";
 
-/** A refusal's JSON `{ "error", "message" }` body by its message; any other body as sent. */
-function failureText(body: string): string {
+/** Keep a sandbox diagnosis alongside the full message a Retry hands to the startup banner. */
+function failureDetail(body: string): { message: string; cause?: StartupCause } {
   try {
-    const message: unknown = JSON.parse(body)?.message;
-    if (typeof message === "string" && message) return message;
+    const { message, cause } = JSON.parse(body);
+    if (typeof message === "string" && message) {
+      if (cause?.kind === "sandbox_config_permission_denied" && typeof cause.path === "string") {
+        return { message, cause };
+      }
+      return { message };
+    }
   } catch {
     // Plain text.
   }
-  return body;
+  return { message: body };
 }
 
 interface RespawnSnapshot {
@@ -32,7 +38,7 @@ export function useRespawnSession(
     /** Restart instead: stop the Worker or its start in progress, then start a replacement. */
     restart?: boolean;
     /** Called with the failure's HTTP status, or null when the request never got one, and its full detail. */
-    onFailed?: (status: number | null, error: string, detail: string) => void;
+    onFailed?: (status: number | null, error: string, detail: string, cause?: StartupCause) => void;
   } = {},
 ) {
   const [snapshot, setSnapshot] = useState<RespawnSnapshot>({
@@ -71,7 +77,7 @@ export function useRespawnSession(
         settle("ok", null);
         return true;
       }
-      const body = failureText(await res.text().catch(() => ""));
+      const { message: body, cause } = failureDetail(await res.text().catch(() => ""));
       // Another Device's restart is already doing this one's job.
       if (restart && res.status === 409 && body.startsWith("restart_in_progress")) {
         settle("ok", null);
@@ -79,7 +85,7 @@ export function useRespawnSession(
       }
       const error = `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
-      onFailed?.(res.status, error, body || error);
+      onFailed?.(res.status, error, body || error, cause);
       return false;
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);

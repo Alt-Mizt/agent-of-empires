@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
+use crate::acp::state::StartupCause;
 use crate::acp::supervisor::{
     command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservationOutcome, SpawnRequest,
     Supervisor, SupervisorError,
@@ -560,7 +561,8 @@ async fn build_spawn_request(
             {
                 return Err(PrepFailure::Raced);
             }
-            let message = format!("sandbox container ensure failed: {e}");
+            let detail = StartupCause::format_sandbox_error(&e);
+            let message = format!("sandbox container ensure failed: {detail}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
             let published = crate::server::api::publish_startup_error_with_cause_if_current(
                 &state,
@@ -568,7 +570,7 @@ async fn build_spawn_request(
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
-                crate::session::SandboxLoginUnsupported::cause_of(&e),
+                StartupCause::from_sandbox_error(&e),
                 target.scheduled_wake,
             )
             .await;
@@ -780,6 +782,88 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resume_and_retry_report_unreadable_sandbox_config() {
+        use super::super::test_fixtures::sandboxed_instance;
+        use crate::server::api::{restart_acp, spawn_acp};
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+            Json,
+        };
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _path) = crate::server::acp_sandbox::test_support::construction_runtime();
+        let project = crate::session::test_support::project_dir(home.path());
+        let id = "s-permissions";
+        let mut inst = sandboxed_instance(home.path(), id, &project, true);
+        inst.agent_name = Some("claude".into());
+        let config = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".claude/sandbox-v2")
+            .join(id);
+        let sessions = config.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(home.path().join(".claude/settings.json"), "{}").unwrap();
+        crate::migrations::v033_isolate_sandbox_content::certify_test_content(
+            &crate::session::get_app_dir().unwrap(),
+            id,
+            &config,
+            &[".claude"],
+        )
+        .unwrap();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let target = ResumeTarget::from_instance(&inst);
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+
+        fs::set_permissions(&sessions, Permissions::from_mode(0o000)).unwrap();
+        let result =
+            build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended).await;
+        let startup = state.acp_event_store.unassigned_startup_error(id);
+
+        state.instances.write().await[0].status = crate::session::Status::Error;
+        let request = || Ok(Json(serde_json::from_str("{}").unwrap()));
+        let spawn = spawn_acp(State(state.clone()), Path(id.into()), request()).await;
+        let restart = restart_acp(State(state.clone()), Path(id.into()), request()).await;
+        fs::set_permissions(&sessions, Permissions::from_mode(0o700)).unwrap();
+
+        let assert_chain = |message: &str| {
+            assert!(message.contains("ensuring sandbox container"), "{message}");
+            assert!(message.contains("Permission denied"), "{message}");
+            assert!(message.contains(config.to_str().unwrap()), "{message}");
+        };
+        assert!(matches!(result, Err(PrepFailure::Reported)));
+        let (message, _, cause) = startup.unwrap();
+        assert_chain(&message);
+        assert_eq!(
+            cause,
+            Some(StartupCause::SandboxConfigPermissionDenied {
+                path: config.display().to_string(),
+            })
+        );
+        for response in [spawn.into_response(), restart.into_response()] {
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["cause"], serde_json::json!(cause));
+            assert_chain(body["message"].as_str().unwrap());
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]

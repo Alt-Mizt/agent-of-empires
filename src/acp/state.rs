@@ -372,6 +372,8 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// The host cannot access this Session's sandbox config directory.
+    SandboxConfigPermissionDenied { path: String },
     /// aoe could not install its pinned copy of the adapter.
     AdapterSetupFailed { adapter: String },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
@@ -403,6 +405,36 @@ pub enum AdapterUnavailable {
 }
 
 impl StartupCause {
+    /// Keep the context chain without copying runtime stderr or TOML source lines into ACP.
+    pub fn format_sandbox_error(error: &anyhow::Error) -> String {
+        use crate::containers::error::DockerError;
+
+        error
+            .chain()
+            .map(|cause| {
+                if let Some(DockerError::ImagePullFailed { runtime, image, .. }) =
+                    cause.downcast_ref::<DockerError>()
+                {
+                    format!("{runtime} couldn't pull image {image}")
+                } else if let Some(err) = cause.downcast_ref::<toml::de::Error>() {
+                    err.message().to_owned()
+                } else {
+                    cause.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    pub fn from_sandbox_error(error: &anyhow::Error) -> Option<Self> {
+        crate::session::SandboxLoginUnsupported::cause_of(error).or_else(|| {
+            let path = crate::session::config::container_config::denied_sandbox_config(error)?;
+            Some(Self::SandboxConfigPermissionDenied {
+                path: path.display().to_string(),
+            })
+        })
+    }
+
     /// How to fix this cause, usually a command, if aoe knows one.
     pub fn hint(&self) -> Option<String> {
         match self {
@@ -414,6 +446,9 @@ impl StartupCause {
                 profile.as_deref(),
                 tool,
                 command.as_deref(),
+            )),
+            Self::SandboxConfigPermissionDenied { path } => Some(format!(
+                "Check ownership and permissions of {path} on the host, then Retry"
             )),
             Self::AdapterSetupFailed { adapter } => Some(format!(
                 "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
@@ -2362,6 +2397,40 @@ pub mod test_support {
 mod tests {
     use super::test_support::{chunk, comparable, prompt, stopped};
     use super::*;
+
+    #[test]
+    fn sandbox_errors_keep_permission_context_without_stderr_or_toml_source() {
+        use crate::containers::{
+            error::DockerError, image_pull::PullFailureReason,
+            sandbox_image::AutomaticImagesUnavailable,
+        };
+
+        let pull = anyhow::Error::new(AutomaticImagesUnavailable {
+            exact: "sandbox:1.2.3".into(),
+            minor: "sandbox:1.2".into(),
+            source: DockerError::ImagePullFailed {
+                runtime: "docker",
+                image: "sandbox:1.2".into(),
+                detail: "STDERR_SENTINEL".into(),
+                reason: PullFailureReason::Other,
+            },
+        });
+        let parse = toml::from_str::<toml::Table>(r#"name = "TOML_SENTINEL" !"#).unwrap_err();
+        assert!(parse.to_string().contains("TOML_SENTINEL"));
+        let denied = anyhow::Error::new(std::io::Error::from_raw_os_error(nix::libc::EACCES))
+            .context("accessing sandbox config /home/dev/.pi/sandbox-v2/s-1");
+        for (error, expected) in [
+            (pull, "docker couldn't pull image sandbox:1.2"),
+            (parse.clone().into(), parse.message()),
+            (denied, "/home/dev/.pi/sandbox-v2/s-1: Permission denied"),
+        ] {
+            let error = error.context("ensuring sandbox container");
+            let message = StartupCause::format_sandbox_error(&error);
+            assert!(message.starts_with("ensuring sandbox container: "));
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("SENTINEL"));
+        }
+    }
 
     fn fresh_state() -> AcpState {
         AcpState::new(

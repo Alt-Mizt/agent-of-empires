@@ -1371,7 +1371,8 @@ export function useAcpSession(
       dismissConfigOptionSwitchFailed: () => dispatch({ kind: "dismiss_config_option_switch_failed" }),
       markRestartStarted: (epoch: number, retriedError?: string) =>
         dispatch({ kind: "restart_started", epoch, retriedError }),
-      markRestartFailed: (epoch: number, message: string) => dispatch({ kind: "restart_failed", epoch, message }),
+      markRestartFailed: (epoch: number, message: string, cause?: StartupCause) =>
+        dispatch({ kind: "restart_failed", epoch, message, cause }),
     }),
     [],
   );

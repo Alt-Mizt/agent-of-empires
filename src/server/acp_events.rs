@@ -13,7 +13,7 @@ use super::state::{instance_lock_in, AppState};
 pub(crate) use crate::acp::startup_claim::retry_test_gate;
 use crate::acp::startup_claim::StartupErrorClaim;
 pub(crate) use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, RetryStarting};
-use crate::acp::state::Event;
+use crate::acp::state::{Event, StartupCause};
 use crate::server::{acp_ws, api};
 
 #[cfg(test)]
@@ -1881,11 +1881,12 @@ impl RetryStartingGuard {
         {
             return;
         }
+        let detail = StartupCause::format_sandbox_error(error);
         self.failure = Some(RetryFailure {
             message: format!(
-                "Failed to prepare the sandbox for structured view agent {agent:?}: {error:#}"
+                "Failed to prepare the sandbox for structured view agent {agent:?}: {detail}"
             ),
-            cause: crate::session::SandboxLoginUnsupported::cause_of(error),
+            cause: StartupCause::from_sandbox_error(error),
         });
     }
 

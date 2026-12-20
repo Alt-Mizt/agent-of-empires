@@ -675,7 +675,10 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
     if certificate.policy != CONTENT_POLICY
         || certificate.instance != instance
         || certificate.root.path != path
-        || identity(path)?.as_ref() != Some(&certificate.identity)
+        || identity(path)
+            .with_context(|| container_config::SandboxConfigPath(path.to_owned()))?
+            .as_ref()
+            != Some(&certificate.identity)
     {
         return Ok(None);
     }
@@ -727,13 +730,8 @@ pub(crate) fn revoke_content_root(app: &Path, instance: &str, root: &AnchoredDir
 pub(crate) fn certify_owned_test_root(app: &Path, instance: &str, path: &Path) -> Result<()> {
     certify_test_content(app, instance, path, &[])
 }
-#[cfg(test)]
-pub(crate) fn certify_test_content(
-    app: &Path,
-    instance: &str,
-    path: &Path,
-    roles: &[&str],
-) -> Result<()> {
+#[cfg(any(test, debug_assertions))]
+pub fn certify_test_content(app: &Path, instance: &str, path: &Path, roles: &[&str]) -> Result<()> {
     let path = canonical_expected_path(path)?;
     let certificate = RootCertificate {
         policy: CONTENT_POLICY,

@@ -6,7 +6,6 @@ use crate::acp::protocol::{
     ContainerState, TerminalCheckResponse, TerminalContext, TerminalConversation, TerminalExpected,
     TerminalSwitchReason, TerminalSwitchRequest,
 };
-use crate::acp::state::StartupCause;
 use crate::server::api::{find_instance, instance_exists};
 use crate::session::{
     Held, Instance, ResumeIntent, SessionStore, Status, TerminalContextResume, Unserved, View,
@@ -467,7 +466,8 @@ async fn deferred_enable_request(
     {
         Ok(info) => info,
         Err(e) => {
-            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");
+            let detail = StartupCause::format_sandbox_error(&e);
+            tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {detail}");
             if let Some(login) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 // The user switched the view, so no push.
                 state.session_service.sandbox_login.hold(
@@ -478,8 +478,8 @@ async fn deferred_enable_request(
                 return Some(Err(EnableFailure::LoginRequired(login.clone())));
             }
             return Some(Err(EnableFailure::Other {
-                message: format!("container start failed: {e}"),
-                cause: crate::session::SandboxLoginUnsupported::cause_of(&e),
+                message: format!("container start failed: {detail}"),
+                cause: StartupCause::from_sandbox_error(&e),
             }));
         }
     };
@@ -728,12 +728,13 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
     {
         return launch_error_response("sandbox container for Terminal view", error);
     }
+    let error = StartupCause::format_sandbox_error(error);
     tracing::warn!(target: "acp.switch", %error, "sandbox container did not start before the switch");
     crate::server::api::text_error_with_code_header(
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
             TerminalSwitchReason::SandboxStartFailed,
         ),
-        format!("The sandbox container did not start: {error:#}"),
+        format!("The sandbox container did not start: {error}"),
     )
 }
 

@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::acp::acp_client::AcpError;
+use crate::acp::state::StartupCause;
 use crate::acp::supervisor::{SpawnRequest, SupervisorError};
 use crate::server::AppState;
 
@@ -347,11 +348,20 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if error.is::<crate::session::NativeStoreUnavailable>() {
         return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
     }
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{context}: {error}"),
-    )
-        .into_response()
+    let message = format!("{context}: {}", StartupCause::format_sandbox_error(error));
+    // A Retry from Error has no Starting guard to publish the diagnosis.
+    if let Some(cause) = StartupCause::from_sandbox_error(error) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "sandbox_preparation_failed",
+                "message": message,
+                "cause": cause,
+            })),
+        )
+            .into_response();
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
 }
 
 async fn pick_agent(

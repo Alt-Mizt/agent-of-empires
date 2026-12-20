@@ -543,12 +543,25 @@ pub async fn reconcile_acp_workers(
                 "structured-view worker respawn budget exhausted; parking session"
             );
             if parked.insert(id.clone()) {
-                crate::server::api::publish_startup_error_if_current(
+                // Parking reports the last launch, so keep its diagnosis until a new failure or assignment.
+                let cause = query_flushed(
+                    supervisor,
+                    &state.acp_event_store,
+                    &id,
+                    "startup cause",
+                    EventStore::unassigned_startup_error,
+                )
+                .await
+                .flatten()
+                .and_then(|(_, _, cause)| cause);
+                crate::server::api::publish_startup_error_with_cause_if_current(
                     state,
                     &id,
                     &target.source_profile,
                     target.lifecycle_generation,
                     park_message(&target.project_path),
+                    cause,
+                    false,
                 )
                 .await;
             }
@@ -1020,6 +1033,45 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn respawn_exhaustion_replays_only_the_current_startup_cause() {
+        use crate::acp::state::StartupCause;
+        use test_fixtures::Logged::{Assigned, OtherStartupError};
+
+        let id = "s-park";
+        let (_home, state, _project) = test_state(id);
+        state.instances.write().await[0]
+            .queued_prompts
+            .push(test_fixtures::queued_prompt());
+        let denied = StartupCause::SandboxConfigPermissionDenied {
+            path: "/home/dev/.pi/sandbox-v2/s-park".into(),
+        };
+        for later in [None, Some(OtherStartupError), Some(Assigned)] {
+            let mut tick = Tick::default();
+            tick.attempted.insert(id.into());
+            for _ in 0..RECONCILER_MAX_RESPAWNS_IN_WINDOW {
+                record_and_check_respawn_budget(&mut tick.respawn_history, id, Instant::now());
+                state.acp_supervisor.publish_startup_error_with_cause(
+                    id,
+                    "Permission denied".into(),
+                    Some(denied.clone()),
+                );
+            }
+            test_fixtures::log_events(&state, id, later.as_slice());
+            tick.run(&state).await;
+            assert!(tick.parked.contains(id));
+            let events = state.acp_event_store.replay_from(id, 0);
+            let Some((_, crate::acp::Event::AgentStartupError { message, cause, .. })) =
+                events.last()
+            else {
+                panic!("missing parking event");
+            };
+            assert!(message.contains("auto-respawn paused"));
+            assert_eq!(cause.as_ref(), later.is_none().then_some(&denied));
+        }
     }
 
     #[cfg(unix)]
